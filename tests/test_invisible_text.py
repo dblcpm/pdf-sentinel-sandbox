@@ -172,3 +172,70 @@ class TestInvisibleTextDetection:
         assert 'white_rgb_text' in types_found
         assert 'invisible_rendering_mode' in types_found
         assert 'zero_size_font' in types_found
+
+
+class TestInvisibleTextOnScanner:
+    """Regression tests for the O(n) two-pass rewrite."""
+
+    def test_output_shape_is_backward_compatible(self, analyzer):
+        """The 'pattern' field (read by app.py) and the legacy fields persist."""
+        pdf_content = "BT 1 1 1 rg /F1 12 Tf (hidden text) Tj ET"
+        result = analyzer.detect_invisible_text(pdf_content)
+
+        assert len(result) >= 1
+        d = next(x for x in result if x['type'] == 'white_rgb_text')
+        # Exactly the keys downstream consumers (app.py, risk scorer, tests) rely on.
+        for key in ('type', 'description', 'pattern', 'content', 'extracted_text', 'position'):
+            assert key in d, f"missing backward-compatible key {key!r}"
+        assert d['pattern'] == '1 1 1 rg (white RGB)'
+        assert d['content'] == d['extracted_text'] == 'hidden text'
+        assert isinstance(d['position'], int)
+
+    def test_font_size_two_digits_not_flagged_as_zero(self, analyzer):
+        """'10 Tf' / '20 Tf' must NOT match the zero-size-font marker.
+
+        The old `0\\s+Tf` regex matched the '0 Tf' substring of '10 Tf',
+        a false positive; the lookbehind in the new marker fixes it.
+        """
+        for size in ("10", "20", "120"):
+            content = f"BT /F1 {size} Tf (normal visible text) Tj ET"
+            result = analyzer.detect_invisible_text(content)
+            assert not any(d['type'] == 'zero_size_font' for d in result), \
+                f"'{size} Tf' wrongly flagged as zero-size font"
+
+    def test_bt_inside_word_not_treated_as_operator(self, analyzer):
+        """'BT'/'ET' embedded in words must not start/stop a text block."""
+        # 'rg' marker present but only inside a word containing BT — no real block.
+        content = "OBTUSE 1 1 1 rg DEBT (not a text block) some prose"
+        result = analyzer.detect_invisible_text(content)
+        assert result == []
+
+    def test_large_input_is_linear_not_catastrophic(self, analyzer):
+        """A 1 MB input with many blocks completes quickly (backtracking guard).
+
+        The previous re.DOTALL patterns exhibited O(n^2)+ backtracking on large
+        content; this asserts the rewrite stays comfortably linear.
+        """
+        import time
+        block = "BT 1 1 1 rg /F1 12 Tf (hidden) Tj ET\n"
+        content = block * 25_000  # ~1 MB
+        t0 = time.perf_counter()
+        result = analyzer.detect_invisible_text(content)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 2.0, f"scan took {elapsed:.2f}s — possible backtracking regression"
+        assert len(result) > 0
+
+    def test_content_beyond_2mb_cap_is_not_scanned(self, analyzer):
+        """Documented limitation: only the first 2 MB of content is scanned."""
+        filler = "A" * (2 * 1024 * 1024 + 10)
+        # Real, well-formed invisible-text block placed entirely beyond the cap
+        # (newlines keep BT/ET as standalone operators, isolating the cap as the
+        # reason it isn't found).
+        content = filler + "\nBT 1 1 1 rg /F1 12 Tf (past the cap) Tj ET\n"
+        result = analyzer.detect_invisible_text(content)
+        assert result == [], "block beyond the 2 MB cap should not be scanned"
+
+        # The same block within the cap is detected.
+        content2 = "BT 1 1 1 rg /F1 12 Tf (within the cap) Tj ET\n" + filler
+        result2 = analyzer.detect_invisible_text(content2)
+        assert any(d['type'] == 'white_rgb_text' for d in result2)

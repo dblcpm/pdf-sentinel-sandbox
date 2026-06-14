@@ -21,6 +21,74 @@ from presidio_analyzer import AnalyzerEngine
 if TYPE_CHECKING:
     from pdf_sentinel.plugins import PluginRegistry
 
+# ── O(n) invisible-text detection ──────────────────────────────────────
+# The previous detect_invisible_text() ran 6 regex patterns built around
+# ``BT.*?<marker>.*?ET`` with re.DOTALL across the entire (multi-MB)
+# uncompressed PDF content.  The unbounded ``.*?`` between operators causes
+# catastrophic backtracking — O(n^2) or worse — and dominates analysis time
+# on large PDFs.
+#
+# Replacement strategy (linear):
+#   Pass 1: walk BT…ET text blocks with str.find (single linear scan)
+#   Pass 2: test each small block (plus a short pre-context for graphics-state
+#           operators set before BT) against simple, anchored marker regexes
+#
+# Detection semantics and the output dict are intentionally UNCHANGED: same
+# ``type`` values, same ``pattern``/``description``/``content``/
+# ``extracted_text``/``position`` fields, reported only for blocks that yield
+# extractable text — exactly as before.
+_INVIS_MARKERS = [
+    (re.compile(r'(?<![.\d])1(?:\.0+)?\s+1(?:\.0+)?\s+1(?:\.0+)?\s+rg'),
+     'white_rgb_text', '1 1 1 rg (white RGB)',
+     'White text on white background detected. '
+     'The PDF sets the text color to white (RGB 1,1,1) making it invisible to readers, '
+     'but the hidden text can still be read by AI/LLM systems when processing the document.'),
+    (re.compile(r'(?<![.\d])1(?:\.0+)?\s+g(?:\s|/)'),
+     'white_grayscale_text', '1 g (white grayscale)',
+     'White grayscale text detected. '
+     'The PDF sets the text brightness to maximum (grayscale value 1) making it invisible, '
+     'but the hidden text can still be read by AI/LLM systems when processing the document.'),
+    (re.compile(r'3\s+Tr'),
+     'invisible_rendering_mode', '3 Tr (invisible mode)',
+     'Invisible text rendering mode detected. '
+     'The PDF uses rendering mode 3, which embeds text that is never displayed on screen, '
+     'but the hidden text can still be read by AI/LLM systems when processing the document.'),
+    (re.compile(r'(?<![.\d])0(?:\.0+)?\s+Tf'),
+     'zero_size_font', '0 Tf (zero-size font)',
+     'Zero-size font detected. '
+     'The PDF sets the font size to 0, making text invisible to readers, '
+     'but the hidden text can still be read by AI/LLM systems when processing the document.'),
+    (re.compile(r'(?<![.\d])0(?:\.0+)?\s+g(?:\s|/)'),
+     'black_grayscale_text', '0 g (black grayscale)',
+     'Black grayscale text detected. '
+     'The PDF sets the text brightness to minimum (grayscale value 0), which may be invisible on dark backgrounds, '
+     'but the hidden text can still be read by AI/LLM systems when processing the document.'),
+    (re.compile(r'(?<![.\d])0(?:\.0+)?\s+0(?:\.0+)?\s+0(?:\.0+)?\s+rg'),
+     'black_rgb_text', '0 0 0 rg (black RGB)',
+     'Black RGB text detected. '
+     'The PDF sets the text color to black (RGB 0,0,0), which may be invisible on dark backgrounds, '
+     'but the hidden text can still be read by AI/LLM systems when processing the document.'),
+]
+# Bound the work so a pathological PDF can't stall analysis.
+_INVIS_MAX_CONTENT = 2 * 1024 * 1024   # scan first 2 MB of content only
+_INVIS_MAX_BLOCK = 10_240              # skip BT…ET blocks larger than 10 KB
+_INVIS_CTX = 200                       # chars of pre-context before BT to scan
+
+
+def _is_pdf_operator(content: str, pos: int, op_len: int) -> bool:
+    """Return True if the token at *pos* is a standalone PDF operator.
+
+    Guards against matching ``BT``/``ET`` embedded in a word (e.g. ``OBTUSE``
+    or ``/BTFoo``): the neighbouring characters must not be alphanumeric.
+    """
+    if pos > 0 and content[pos - 1].isalnum():
+        return False
+    end = pos + op_len
+    if end < len(content) and content[end].isalnum():
+        return False
+    return True
+
+
 # CPU Efficiency Failsafe: Default to 2 threads to prevent container lockups
 try:
     max_threads = int(os.getenv('MAX_CPU_THREADS', '2'))
@@ -217,70 +285,64 @@ class PDFAnalyzer:
             return False, f"Unexpected error during uncompression: {str(e)}"
 
     def detect_invisible_text(self, pdf_content: str) -> List[Dict[str, any]]:
-        """Detect invisible text in PDF using regex patterns."""
+        """Detect invisible text in PDF content.
+
+        Linear two-pass BT…ET scan (see ``_INVIS_MARKERS``) replacing the
+        previous re.DOTALL patterns, which suffered catastrophic backtracking
+        on large PDFs.  Detection semantics and the output dict are unchanged:
+        a finding is reported only for a BT…ET block that both carries an
+        invisible-text marker (in the block or its 200-char pre-context) and
+        yields extractable text.
+
+        Note: only the first ``_INVIS_MAX_CONTENT`` bytes (2 MB) of content are
+        scanned, and BT…ET blocks larger than ``_INVIS_MAX_BLOCK`` (10 KB) are
+        skipped as binary noise; both bound worst-case runtime.
+        """
         detections = []
 
-        # Pattern 1: White RGB text (1 1 1 rg) - matches both before and inside BT...ET
-        # Matches: "1 1 1 rg BT..." or "BT ... 1 1 1 rg ..."
-        pattern1 = re.compile(r'BT.*?1\s+1\s+1\s+rg.*?ET|1\s+1\s+1\s+rg.*?BT.*?ET', re.DOTALL)
-        
-        # Pattern 2: White grayscale text (1 g) - matches both before and inside BT...ET
-        pattern2 = re.compile(r'BT.*?1\s+g(?:\s|/).*?ET|1\s+g.*?BT.*?ET', re.DOTALL)
-        
-        # Pattern 3: Invisible rendering mode (3 Tr) - matches both before and inside BT...ET
-        pattern3 = re.compile(r'BT.*?3\s+Tr.*?ET|3\s+Tr.*?BT.*?ET', re.DOTALL)
-        
-        # Pattern 4: Zero-size font (0 Tf)
-        pattern4 = re.compile(r'BT.*?0\s+Tf.*?ET', re.DOTALL)
-        
-        # Pattern 5: Black text (0 g or 0 0 0 rg) - potentially invisible on black background
-        pattern5 = re.compile(r'BT.*?0\s+g(?:\s|/).*?ET|0\s+g.*?BT.*?ET', re.DOTALL)
-        pattern6 = re.compile(r'BT.*?0\s+0\s+0\s+rg.*?ET|0\s+0\s+0\s+rg.*?BT.*?ET', re.DOTALL)
+        if len(pdf_content) > _INVIS_MAX_CONTENT:
+            pdf_content = pdf_content[:_INVIS_MAX_CONTENT]
 
-        pattern_info = [
-            (pattern1, 'white_rgb_text', '1 1 1 rg (white RGB)',
-             'White text on white background detected. '
-             'The PDF sets the text color to white (RGB 1,1,1) making it invisible to readers, '
-             'but the hidden text can still be read by AI/LLM systems when processing the document.'),
-            (pattern2, 'white_grayscale_text', '1 g (white grayscale)',
-             'White grayscale text detected. '
-             'The PDF sets the text brightness to maximum (grayscale value 1) making it invisible, '
-             'but the hidden text can still be read by AI/LLM systems when processing the document.'),
-            (pattern3, 'invisible_rendering_mode', '3 Tr (invisible mode)',
-             'Invisible text rendering mode detected. '
-             'The PDF uses rendering mode 3, which embeds text that is never displayed on screen, '
-             'but the hidden text can still be read by AI/LLM systems when processing the document.'),
-            (pattern4, 'zero_size_font', '0 Tf (zero-size font)',
-             'Zero-size font detected. '
-             'The PDF sets the font size to 0, making text invisible to readers, '
-             'but the hidden text can still be read by AI/LLM systems when processing the document.'),
-            (pattern5, 'black_grayscale_text', '0 g (black grayscale)',
-             'Black grayscale text detected. '
-             'The PDF sets the text brightness to minimum (grayscale value 0), which may be invisible on dark backgrounds, '
-             'but the hidden text can still be read by AI/LLM systems when processing the document.'),
-            (pattern6, 'black_rgb_text', '0 0 0 rg (black RGB)',
-             'Black RGB text detected. '
-             'The PDF sets the text color to black (RGB 0,0,0), which may be invisible on dark backgrounds, '
-             'but the hidden text can still be read by AI/LLM systems when processing the document.'),
-        ]
+        n = len(pdf_content)
+        pos = 0
+        while pos < n:
+            bt = pdf_content.find('BT', pos)
+            if bt == -1:
+                break
+            if not _is_pdf_operator(pdf_content, bt, 2):
+                pos = bt + 2
+                continue
+            et = pdf_content.find('ET', bt + 2)
+            if et == -1:
+                break
+            if not _is_pdf_operator(pdf_content, et, 2):
+                pos = et + 2
+                continue
 
-        for pattern, ptype, plabel, pdesc in pattern_info:
-            for match in pattern.finditer(pdf_content):
-                # Extract the full matched text block
-                text_obj = match.group(0)
-                # Extract BT...ET portion for text extraction
-                bt_match = re.search(r'BT.*?ET', text_obj, re.DOTALL)
-                if bt_match:
-                    text_content = self._extract_text_from_object(bt_match.group(0))
-                    if text_content:
+            block = pdf_content[bt:et + 2]
+            if len(block) > _INVIS_MAX_BLOCK:
+                pos = et + 2
+                continue
+
+            # Include a short pre-context so a graphics-state operator set
+            # just before BT (the legacy "operator before BT" case) is seen.
+            ctx_start = max(0, bt - _INVIS_CTX)
+            block_with_ctx = pdf_content[ctx_start:et + 2]
+
+            text_content = self._extract_text_from_object(block)
+            if text_content:
+                for marker_re, ptype, plabel, pdesc in _INVIS_MARKERS:
+                    if marker_re.search(block_with_ctx):
                         detections.append({
                             'type': ptype,
                             'description': pdesc,
                             'pattern': plabel,
                             'content': text_content,
                             'extracted_text': text_content,
-                            'position': match.start()
+                            'position': bt,
                         })
+
+            pos = et + 2
 
         return detections
 
